@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-HK"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>鐘位地圖</title>
+<style>
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;font:16px system-ui,sans-serif;background:#10251f;color:#fff}
+body{display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#st{padding:6px 10px;font-size:14px}
+#main{flex:1;position:relative;overflow:hidden}
+#bg,#map,.page{position:absolute;inset:0}
+#bg{background:center/cover no-repeat}
+.page{background:#10251f;overflow:auto;padding:10px;display:none;z-index:5}
+nav{display:flex;gap:6px;padding:6px;flex-wrap:wrap}
+button,select,input,textarea{font:inherit;padding:10px;border-radius:8px;border:1px solid #789;background:#fff;color:#111}
+button{flex:1;background:#ffd23f;border:0;font-weight:600}
+input,textarea{width:100%;margin:3px 0}
+fieldset{border:1px solid #567;border-radius:8px;padding:8px;margin:8px 0}
+.row{display:flex;gap:6px;margin:4px 0}
+.thumb{max-width:100%;max-height:120px;display:block}
+.lb{background:#fff;padding:1px 4px;border-radius:4px}
+#pv{background:#000;z-index:8;padding:0;flex-direction:column}
+#img{flex:1;min-height:0;position:relative;background:center/contain no-repeat}
+#img button{position:absolute;top:45%;width:48px;opacity:.8}
+#dist{color:#3f6;font-size:22px;font-weight:700;padding:8px;text-align:center}
+</style></head><body>
+<div id="st">載入中…</div>
+<div id="err" style="color:#ff8a80;padding:0 10px" onclick="askKey()" hidden></div>
+<div id="main">
+ <div id="bg"></div><div id="map"></div>
+ <div class="page" id="edit"></div>
+ <div class="page" id="pv">
+  <div id="dist"></div>
+  <div id="img"><button id="prev" style="left:4px">◀</button><button id="next" style="right:4px">▶</button></div>
+  <nav><select id="pvSel"></select><button id="pvBack">返回</button></nav>
+ </div>
+</div>
+<nav id="home"><button id="start">開始</button><button id="mapBtn">地圖</button><button id="inBtn">輸入</button></nav>
+<nav id="view" hidden><select id="sel"></select><button id="mark">標示</button><button id="pic">圖示</button><button id="plain">地圖</button><button id="back">返回</button></nav>
+<script>
+const $=id=>document.getElementById(id);
+const logErr=console.error;
+console.error=(...a)=>{logErr(...a);const m=a.join(' ').match(/\w+MapError/);if(m){$('err').hidden=false;$('err').textContent='地圖錯誤:'+m[0]+'（按此更改 API key）'}};
+const NAMES='0,簽薄1,1,2,3,4,簽薄2,5,6,7,8,外圍,9,10,11,12,13,14,15,簽薄3,16,17,18,19,20,21'.split(',');
+const blank=n=>({n,p:'',ll:'',img:''});
+let data=NAMES.map(n=>({...blank(n),nodes:[]}));
+let map,me,marks=[],mode='home',cur=0,g=0,locked=false,seq=[],si=0;
+
+/* 儲存:IndexedDB 可放大量圖片 */
+const db=new Promise((ok,no)=>{const r=indexedDB.open('patrol',1);r.onupgradeneeded=()=>r.result.createObjectStore('s');r.onsuccess=()=>ok(r.result);r.onerror=no});
+const save=async()=>{try{(await db).transaction('s','readwrite').objectStore('s').put(data,'d')}catch(e){alert('儲存失敗')}};
+const load=async()=>{try{const d=await db;await new Promise(ok=>{const r=d.transaction('s').objectStore('s').get('d');r.onsuccess=()=>{if(r.result)data=r.result;ok()};r.onerror=ok})}catch(e){}};
+
+const pos=o=>{const m=String(o.ll).match(/(-?\d+(?:\.\d+)?)[,，\s]+(-?\d+(?:\.\d+)?)/);return m?{lat:+m[1],lng:+m[2]}:null};
+function dist(a,b){if(!a||!b)return Infinity;const r=Math.PI/180,x=(b.lng-a.lng)*r*Math.cos((a.lat+b.lat)/2*r),y=(b.lat-a.lat)*r;return Math.hypot(x,y)*6371000}
+const dtxt=o=>me?Math.round(dist(me,pos(o)))+'米':'';
+const title=(c,o)=>o===c?c.n+'號鐘位':(o.n||o.p||'節點');
+const valid=()=>data.map((c,i)=>i).filter(i=>pos(data[i]));
+const nearest=()=>valid().sort((a,b)=>dist(me,pos(data[a]))-dist(me,pos(data[b])))[0];
+const bgImg=s=>String(s).startsWith('data:image/')?`url("${s}")`:'none';
+
+function points(){
+ if(mode==='home')return valid().map(i=>({c:data[i],o:data[i],col:'#e22'}));
+ const c=data[cur];if(!c)return[];
+ const v=valid(),nx=data[v.find(i=>i>cur)??v[0]];
+ const a=[{c,o:c,col:'#e22'}];
+ if(nx&&nx!==c)a.push({c:nx,o:nx,col:'#000'});
+ c.nodes.forEach(o=>a.push({c,o,col:'#9f9'}));
+ return a.filter(x=>pos(x.o));
+}
+function icon(col){return{path:google.maps.SymbolPath.CIRCLE,scale:9,fillColor:col,fillOpacity:1,strokeColor:'#fff',strokeWeight:2,labelOrigin:new google.maps.Point(0,2.6)}}
+function draw(){
+ if(!map)return;
+ marks.forEach(m=>m.setMap(null));marks=[];
+ const size=Math.min(28,Math.max(12,12+(map.getZoom()-18)*4))+'px';
+ points().forEach(x=>{
+  const m=new google.maps.Marker({map,position:pos(x.o),icon:icon(x.col),label:{text:title(x.c,x.o)+' '+dtxt(x.o),fontSize:size,color:'#000',className:'lb'}});
+  m.addListener('click',()=>openView(x.o));marks.push(m);
+ });
+ if(me)marks.push(new google.maps.Marker({map,position:me,icon:icon('#ff0'),zIndex:999}));
+ background();
+}
+function background(){
+ const b=$('bg');
+ if(mode!=='pic'){b.style.background='';return}
+ const near=points().map(x=>({o:x.o,d:dist(me,pos(x.o))})).sort((a,b)=>a.d-b.d)[0];
+ b.style.backgroundColor='#000';
+ if(!near||near.d>30)b.style.backgroundImage='none';
+ else if(near.d<=10)b.style.backgroundImage=bgImg(near.o.img);
+}
+function fit(){
+ if(!map)return;
+ const b=new google.maps.LatLngBounds();
+ points().forEach(x=>b.extend(pos(x.o)));if(me)b.extend(me);
+ if(!b.isEmpty()){map.fitBounds(b,50);google.maps.event.addListenerOnce(map,'idle',()=>{if(map.getZoom()>20)map.setZoom(20)})}
+}
+function around(){
+ if(!map||!me)return alert('未取得位置');
+ const y=30/111320,x=y/Math.cos(me.lat*Math.PI/180);
+ map.fitBounds({north:me.lat+y,south:me.lat-y,east:me.lng+x,west:me.lng-x},0);
+}
+function setMode(m){
+ mode=m;$('home').hidden=m!=='home';$('view').hidden=m==='home';
+ $('edit').style.display=$('pv').style.display='none';
+ if(map)map.setMapTypeId(m==='pic'?'none':'roadmap');
+ draw();
+}
+function options(s){s.replaceChildren(...data.map((c,i)=>new Option('鐘位 '+c.n+(pos(c)?' ✓':''),i)))}
+
+/* 相片 */
+function openView(o){
+ seq=[];valid().forEach(i=>[data[i],...data[i].nodes].forEach(p=>seq.push({c:data[i],o:p,i})));
+ if(!seq.length)return alert('請先輸入鐘位');
+ si=Math.max(0,seq.findIndex(x=>x.o===o));
+ options($('pvSel'));$('pv').style.display='flex';show();
+}
+function show(){
+ const x=seq[si],n=nearest();
+ $('pvSel').value=x.i;
+ $('img').style.backgroundImage=bgImg(x.o.img);
+ $('dist').textContent=(me&&n!=null?`${data[n].n}號鐘位在${dtxt(data[n])}外`:'未取得位置')+`｜顯示:${title(x.c,x.o)}`+(x.o.img?'':'(未有圖片)');
+}
+$('prev').onclick=()=>{si=(si+seq.length-1)%seq.length;show()};
+$('next').onclick=()=>{si=(si+1)%seq.length;show()};
+$('pvSel').onchange=e=>{const i=seq.findIndex(x=>x.i==e.target.value);if(i<0)return alert('此鐘位未有坐標');si=i;show()};
+$('pvBack').onclick=()=>$('pv').style.display='none';
+
+/* 輸入 */
+const el=(tag,props,...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+const btn=(t,f)=>el('button',{type:'button',textContent:t,onclick:f});
+function form(o,head,isNode,del){
+ const inp=(k,ph)=>el('input',{value:o[k],placeholder:ph,oninput:e=>o[k]=e.target.value});
+ const p=inp('p','地方名'),ll=inp('ll','坐標，例如 22.3193, 114.1694');
+ const th=el('img',{className:'thumb',src:o.img||'',hidden:!o.img});
+ const file=el('input',{type:'file',accept:'image/*',onchange:e=>{const f=e.target.files[0];if(!f)return;
+  const im=new Image();im.onload=()=>{const k=Math.min(1,1000/Math.max(im.width,im.height)),c=el('canvas',{width:im.width*k,height:im.height*k});
+  c.getContext('2d').drawImage(im,0,0,c.width,c.height);o.img=th.src=c.toDataURL('image/jpeg',.7);th.hidden=false;URL.revokeObjectURL(im.src)};
+  im.src=URL.createObjectURL(f)}});
+ const here=btn('輸入現坐標',()=>{if(!me)return alert('未取得位置');
+  o.ll=ll.value=me.lat.toFixed(6)+', '+me.lng.toFixed(6);
+  if(map)new google.maps.Geocoder().geocode({location:me}).then(r=>{o.p=p.value=r.results[0].formatted_address}).catch(()=>p.placeholder='查不到地方名，請自行輸入')});
+ return el('fieldset',{disabled:locked},el('legend',{textContent:head}),inp('n',isNode?'節點名稱':'鐘位名稱'),p,ll,th,file,el('div',{className:'row'},here,btn('删除',()=>{if(confirm('清除'+head+'?')){del();editor()}})));
+}
+function editor(){
+ const c=data[g],s=el('select',{onchange:e=>pick(+e.target.value)});options(s);s.value=g;
+ $('edit').replaceChildren(
+  el('div',{className:'row'},s,btn('修改',()=>{locked=false;editor()})),
+  form(c,'鐘位',false,()=>Object.assign(c,blank(NAMES[g]||c.n))),
+  ...c.nodes.map((o,i)=>form(o,'節點'+(i+1),true,()=>c.nodes.splice(i,1))),
+  el('div',{className:'row'},btn('加節點',()=>{if(c.nodes.length>=8)return alert('最多8個節點');locked=false;c.nodes.push(blank(''));editor()}),
+   btn('下一组',()=>{save();if(g+1>=data.length){if(data.length>=30)return alert('最多30组');data.push({...blank(String(data.length)),nodes:[]})}pick(g+1)}),
+   btn('完成',async()=>{await save();setMode('home');fit()})),
+  el('div',{className:'row'},btn('匯出到剪貼簿',exp),btn('從剪貼簿輸入',imp)));
+ $('edit').style.display='block';
+}
+function pick(i){g=i;locked=!!pos(data[g]);editor()}
+async function exp(){const t=JSON.stringify(data);try{await navigator.clipboard.writeText(t);alert('已匯出')}catch(e){prompt('請複製',t)}}
+async function imp(){
+ let t;try{t=await navigator.clipboard.readText()}catch(e){t=prompt('請貼上資料')}
+ if(!t)return;
+ try{const d=JSON.parse(t),ok=o=>['n','p','ll','img'].every(k=>typeof o[k]==='string');
+  if(!Array.isArray(d)||!d.length||d.length>30||!d.every(c=>ok(c)&&c.nodes.length<=8&&c.nodes.every(ok)))throw 0;
+  if(!confirm('會取代現有資料，確定?'))return;data=d;await save();pick(0)}catch(e){alert('資料格式不正確')}
+}
+
+$('start').onclick=around;
+$('inBtn').onclick=()=>pick(g);
+$('mapBtn').onclick=()=>{cur=nearest()??0;options($('sel'));$('sel').value=cur;setMode('map');fit()};
+$('sel').onchange=e=>{cur=+e.target.value;draw();fit()};
+$('plain').onclick=()=>setMode('map');
+$('pic').onclick=()=>setMode('pic');
+$('mark').onclick=()=>{const n=nearest();openView(data[n])};
+$('back').onclick=()=>{setMode('home');fit()};
+
+window.gm_authFailure=()=>$('st').textContent='API key 無效，請長按此行重新輸入';
+window.init=()=>{
+ map=new google.maps.Map($('map'),{center:{lat:22.3193,lng:114.1694},zoom:16,backgroundColor:'transparent',disableDefaultUI:true,zoomControl:true,gestureHandling:'greedy'});
+ map.mapTypes.set('none',new google.maps.ImageMapType({getTileUrl:()=>null,tileSize:new google.maps.Size(256,256),name:'none'}));
+ map.addListener('zoom_changed',draw);
+ draw();fit();
+};
+const getKey=()=>{try{return localStorage.gkey}catch(e){}};
+function askKey(){const k=prompt('請輸入 Google Maps API key',getKey()||'');if(k){try{localStorage.gkey=k.trim()}catch(e){}location.reload()}}
+$('st').oncontextmenu=e=>{e.preventDefault();askKey()};
+$('st').ondblclick=askKey;
+load().then(()=>{
+ let first=true;
+ navigator.geolocation?.watchPosition(p=>{
+  me={lat:p.coords.latitude,lng:p.coords.longitude};
+  $('st').textContent=`定位誤差約 ${Math.round(p.coords.accuracy)} 米`;
+  draw();if(first){first=false;fit()}
+  if($('pv').style.display==='flex')show();
+ },()=>$('st').textContent='無法定位:請用 https 開啟並允許位置權限',{enableHighAccuracy:true,maximumAge:2000});
+ const k=getKey();
+ if(!k)return askKey();
+ document.head.append(el('script',{src:'https://maps.googleapis.com/maps/api/js?language=zh-HK&callback=init&key='+encodeURIComponent(k)}));
+});
+</script></body></html>
